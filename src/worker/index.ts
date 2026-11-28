@@ -1894,16 +1894,46 @@ export default {
             // Incremental sync: cheaply find which chats the user is in,
             // then only do the expensive per-chat work (members + unread
             // count) for chats that actually have new messages.
-            const memberRows: any = await env.DB.prepare(
-              'SELECT chat_id FROM chat_members WHERE user_id = ?'
-            ).bind(currentUserId).all();
-            const chatIds: string[] = (memberRows?.results || []).map((r: any) => r.chat_id);
+            // Single indexed query discovers all changed messages across the user's chats.
+            // The old implementation ran one message query per chat every poll,
+            // even when no conversation had changed.
+            const changedRows: any = await env.DB.prepare(
+              `SELECT m.*
+               FROM messages m
+               JOIN chat_members cm ON cm.chat_id = m.chat_id
+               WHERE cm.user_id = ?
+                 AND m.updated_at > ?
+                 AND m.updated_at <= ?
+               ORDER BY m.updated_at ASC, m.iso_date ASC
+               LIMIT 500`
+            ).bind(currentUserId, since, syncCutoff).all();
+
+            const messagesByChat: Record<string, ServerMessage[]> = {};
+            for (const m of (changedRows?.results || [])) {
+              const msg: ServerMessage = {
+                id: m.id,
+                clientMsgId: m.client_msg_id,
+                chatId: m.chat_id,
+                senderId: m.sender_id,
+                senderName: m.sender_name,
+                text: m.text,
+                timestamp: m.timestamp,
+                isoDate: m.iso_date,
+                status: m.status || 'sent',
+                mediaUrl: m.media_url,
+                mediaType: m.media_type,
+                replyToId: m.reply_to_id,
+                replyToText: m.reply_to_text,
+                reactions: parseReactionsJson(m.reactions_json),
+                isEncrypted: Boolean(m.is_encrypted),
+                isEdited: Boolean(m.is_edited),
+              };
+              (messagesByChat[m.chat_id] ||= []).push(msg);
+            }
 
             const changedChats: any[] = [];
-            for (const cId of chatIds) {
-              const newMsgs = await getD1NewMessagesForChat(env.DB, cId, since, syncCutoff);
-              if (newMsgs.length === 0) continue; // nothing changed — skip entirely
-
+            for (const cId of Object.keys(messagesByChat)) {
+              const newMsgs = messagesByChat[cId];
               const chat = await getD1ChatById(env.DB, cId);
               if (!chat) continue;
 
@@ -1914,7 +1944,6 @@ export default {
               let displayAvatar = chat.avatar;
               if (!chat.isGroup && !chat.isSecret) {
                 const otherUser = members.find((m) => m.id !== currentUserId);
-                // Ignore orphaned direct chats after a user is removed from D1.
                 if (!otherUser) continue;
                 displayName = otherUser.name;
                 displayAvatar = otherUser.avatar || generateInitialsAvatarSvg(otherUser.name, otherUser.username);
