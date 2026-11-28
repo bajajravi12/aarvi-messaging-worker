@@ -262,6 +262,9 @@ async function ensureTables(db: any) {
       // Without these, every "WHERE chat_id = ?" query did a full table scan.
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_id_iso ON messages(chat_id, iso_date);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_status ON messages(chat_id, status);`),
+      // Composite index supports unread-count filters without scanning all
+      // messages in each chat.
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages(chat_id, sender_id, status);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);`)
@@ -279,18 +282,19 @@ async function ensureTables(db: any) {
         await db.prepare(
           `ALTER TABLE messages ADD COLUMN updated_at TEXT`
         ).run();
+
+        // Backfill only when the column is first added. Running this UPDATE
+        // on every cold Worker isolate can consume D1 writes repeatedly.
+        await db.prepare(
+          `UPDATE messages
+           SET updated_at = COALESCE(updated_at, iso_date)
+           WHERE updated_at IS NULL`
+        ).run();
       }
 
       await db.prepare(
         `CREATE INDEX IF NOT EXISTS idx_messages_chat_updated
          ON messages(chat_id, updated_at)`
-      ).run();
-
-      // Backfill legacy rows so incremental sync can see old messages too.
-      await db.prepare(
-        `UPDATE messages
-         SET updated_at = COALESCE(updated_at, iso_date)
-         WHERE updated_at IS NULL`
       ).run();
     } catch (migrationError) {
       console.error('Messages updated_at migration failed:', migrationError);
@@ -1807,10 +1811,9 @@ export default {
 
         try {
           const now = Date.now();
-          await env.DB.prepare(
-            'DELETE FROM typing_status WHERE chat_id = ? AND expires_at <= ?'
-          ).bind(chatId, now).run();
-
+          // Expired typing rows are ignored by the SELECT. Avoid a DELETE on
+          // every typing-status poll; the primary key keeps rows bounded per
+          // chat/user and POST false removes the user's row.
           const row: any = await env.DB.prepare(
             `SELECT user_id, user_name, expires_at
              FROM typing_status
