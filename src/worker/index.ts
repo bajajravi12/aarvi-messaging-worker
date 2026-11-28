@@ -1904,8 +1904,7 @@ export default {
                WHERE cm.user_id = ?
                  AND m.updated_at > ?
                  AND m.updated_at <= ?
-               ORDER BY m.updated_at ASC, m.iso_date ASC
-               LIMIT 500`
+               ORDER BY m.updated_at ASC, m.iso_date ASC`
             ).bind(currentUserId, since, syncCutoff).all();
 
             const messagesByChat: Record<string, ServerMessage[]> = {};
