@@ -2054,6 +2054,7 @@ export default {
 
       // 19. Realtime SSE Event Stream
       if (pathname === '/api/realtime' || pathname === '/api/realtime/stream') {
+        if (!decodedUser?.id) return jsonResponse({ error: 'Unauthorized' }, 401);
         if (env.REALTIME && decodedUser?.id) {
           const hub = env.REALTIME.get(env.REALTIME.idFromName('aarvi-global'));
           return hub.fetch('https://realtime.internal/stream?userId=' + encodeURIComponent(decodedUser.id));
