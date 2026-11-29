@@ -1786,11 +1786,13 @@ export default {
         // receipt remains reliable across Cloudflare Worker instances.
         try {
           const eventChat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
-          await broadcastEvent(env, 'message:read', {
-            chatId,
-            userId: currentUserId,
-            readMessageIds
-          }, eventChat?.memberIds);
+          if (eventChat) {
+            await broadcastEvent(env, 'message:read', {
+              chatId,
+              userId: currentUserId,
+              readMessageIds
+            }, eventChat.memberIds);
+          }
         } catch (realtimeError) {
           console.error('[Realtime] message:read broadcast failed:', realtimeError);
         }
