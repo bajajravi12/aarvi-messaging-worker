@@ -1888,6 +1888,49 @@ export default {
         }
       }
 
+      // 16. Presence lookup: only users sharing chats with the requester are visible.
+      if (pathname === '/api/presence' && request.method === 'GET') {
+        if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
+        const requesterId = decodedUser.id;
+        const requestedIds = (url.searchParams.get('userIds') || '')
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean)
+          .slice(0, 200);
+
+        if (env.DB) {
+          try {
+            let query = `SELECT DISTINCT u.id AS userId, COALESCE(u.status, 'offline') AS status,
+              COALESCE(u.last_seen, '') AS lastSeen
+              FROM users u
+              INNER JOIN chat_members target ON target.user_id = u.id
+              INNER JOIN chat_members mine ON mine.chat_id = target.chat_id
+              WHERE mine.user_id = ? AND u.id != ?`;
+            const binds: any[] = [requesterId, requesterId];
+            if (requestedIds.length) {
+              query += ` AND u.id IN (${requestedIds.map(() => '?').join(',')})`;
+              binds.push(...requestedIds);
+            }
+            const rows = await env.DB.prepare(query).bind(...binds).all();
+            return jsonResponse({ presence: rows?.results || [] });
+          } catch (error) {
+            console.warn('[Presence] GET failed:', error);
+            return jsonResponse({ presence: [] });
+          }
+        }
+
+        const allowed = new Set(
+          Object.values(chatsDb)
+            .filter((chat) => chat.memberIds.includes(requesterId))
+            .flatMap((chat) => chat.memberIds)
+        );
+        const presence = Object.values(usersDb)
+          .filter((user) => user.id !== requesterId && allowed.has(user.id) &&
+            (!requestedIds.length || requestedIds.includes(user.id)))
+          .map((user) => ({ userId: user.id, status: user.status || 'offline', lastSeen: user.lastSeen || '' }));
+        return jsonResponse({ presence });
+      }
+
       // 16. Presence Status Update
       if (pathname === '/api/presence' && request.method === 'POST') {
         const body: any = await request.json().catch(() => ({}));
@@ -2058,8 +2101,26 @@ export default {
       if (pathname === '/api/realtime' || pathname === '/api/realtime/stream') {
         if (!decodedUser?.id) return jsonResponse({ error: 'Unauthorized' }, 401);
         if (env.REALTIME && decodedUser?.id) {
+          const currentUserId = decodedUser.id;
+          const nowIso = new Date().toISOString();
+          if (usersDb[currentUserId]) {
+            usersDb[currentUserId].status = 'online';
+            usersDb[currentUserId].lastSeen = nowIso;
+          }
+          if (env.DB) {
+            try {
+              await env.DB.prepare('UPDATE users SET status = ?, last_seen = ?, last_active_timestamp = ? WHERE id = ?')
+                .bind('online', nowIso, Date.now(), currentUserId).run();
+            } catch (error) {
+              console.warn('[Presence] SSE connect status update failed:', error);
+            }
+          }
           const hub = env.REALTIME.get(env.REALTIME.idFromName('aarvi-global'));
-          return hub.fetch('https://realtime.internal/stream?userId=' + encodeURIComponent(decodedUser.id));
+          const streamResponse = await hub.fetch('https://realtime.internal/stream?userId=' + encodeURIComponent(currentUserId));
+          // Stream is registered before broadcasting so all existing clients receive
+          // this presence event, and this client receives subsequent updates.
+          await broadcastEvent(env, 'presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
+          return streamResponse;
         }
         const { readable, writable } = new TransformStream();
         const writer = writable.getWriter();
