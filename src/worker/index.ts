@@ -962,6 +962,11 @@ export default {
     const pathname = url.pathname;
     const jwtSecret = env.JWT_SECRET || '';
 
+    // Fail closed: never issue or accept tokens with an empty signing secret.
+    if (pathname.startsWith('/api/') && !jwtSecret) {
+      return jsonResponse({ error: 'Authentication service is not configured' }, 503);
+    }
+
     // CORS Preflight
     if (request.method === 'OPTIONS') {
       return new Response(null, {
@@ -1641,7 +1646,8 @@ export default {
               return jsonResponse({ error: 'Cannot edit message from another user' }, 403);
             }
             await env.DB.prepare('UPDATE messages SET text = ?, is_edited = 1, updated_at = ? WHERE id = ?').bind(text, new Date().toISOString(), messageId).run();
-            broadcastEvent(env, 'message:edit', { chatId: msgRow.chat_id, messageId, text, isEdited: true });
+            const eventChat = await getD1ChatById(env.DB, msgRow.chat_id);
+            if (eventChat) await broadcastEvent(env, 'message:edit', { chatId: msgRow.chat_id, messageId, text, isEdited: true }, eventChat.memberIds);
             return jsonResponse({ success: true, messageId, text });
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Edit failed' }, 500);
@@ -1667,7 +1673,8 @@ export default {
             const msgRow: any = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(messageId).first();
             if (msgRow && deleteForEveryone) {
               await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(messageId).run();
-              broadcastEvent(env, 'message:delete', { chatId: msgRow.chat_id, messageId, deleteForEveryone: true });
+              const eventChat = await getD1ChatById(env.DB, msgRow.chat_id);
+              if (eventChat) await broadcastEvent(env, 'message:delete', { chatId: msgRow.chat_id, messageId, deleteForEveryone: true }, eventChat.memberIds);
             }
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Delete failed' }, 500);
@@ -1711,7 +1718,8 @@ export default {
             await env.DB.prepare('UPDATE messages SET reactions_json = ?, updated_at = ? WHERE id = ?')
               .bind(JSON.stringify(reactions), new Date().toISOString(), messageId).run();
 
-            broadcastEvent(env, 'message:react', { chatId: msgRow.chat_id, messageId, reactions });
+            const eventChat = await getD1ChatById(env.DB, msgRow.chat_id);
+            if (eventChat) await broadcastEvent(env, 'message:react', { chatId: msgRow.chat_id, messageId, reactions }, eventChat.memberIds);
             return jsonResponse({ success: true, reactions });
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Reaction failed' }, 500);
@@ -1729,7 +1737,8 @@ export default {
         const messageId = body.messageId;
 
         if (chatId) {
-          broadcastEvent(env, 'chat:pin_message', { chatId, pinnedMessageId: messageId });
+          const eventChat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
+          if (eventChat) await broadcastEvent(env, 'chat:pin_message', { chatId, pinnedMessageId: messageId }, eventChat.memberIds);
         }
 
         return jsonResponse({ success: true, pinnedMessageId: messageId });
@@ -1772,11 +1781,12 @@ export default {
         // Incremental /api/sync also carries the updated status, so the
         // receipt remains reliable across Cloudflare Worker instances.
         try {
+          const eventChat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
           await broadcastEvent(env, 'message:read', {
             chatId,
             userId: currentUserId,
             readMessageIds
-          });
+          }, eventChat?.memberIds);
         } catch (realtimeError) {
           console.error('[Realtime] message:read broadcast failed:', realtimeError);
         }
@@ -1821,7 +1831,7 @@ export default {
           }
 
           // SSE remains the instant path when both clients share a Worker instance.
-          broadcastEvent(env, 'typing:change', {
+          await broadcastEvent(env, 'typing:change', {
             chatId,
             userId: decodedUser.id,
             userName: decodedUser.name,
