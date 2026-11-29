@@ -367,6 +367,10 @@ async function sendWorkerWebPushToRecipients(env: Env, chatId: string, senderId:
   const vapidPublic = env.VAPID_PUBLIC_KEY || DEFAULT_VAPID_PUBLIC_KEY;
   const vapidPrivate = env.VAPID_PRIVATE_KEY || DEFAULT_VAPID_PRIVATE_KEY;
   const vapidSubject = env.VAPID_SUBJECT || DEFAULT_VAPID_SUBJECT;
+  if (!vapidPublic || !vapidPrivate || !vapidSubject) {
+    console.warn('[Worker Push] VAPID credentials are not configured; skipping push delivery.');
+    return;
+  }
 
   const payload = JSON.stringify({
     title: `AARVI: ${senderName}`,
