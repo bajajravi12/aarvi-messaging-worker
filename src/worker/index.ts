@@ -962,11 +962,6 @@ export default {
     const pathname = url.pathname;
     const jwtSecret = env.JWT_SECRET || '';
 
-    // Fail closed: never issue or accept tokens with an empty signing secret.
-    if (pathname.startsWith('/api/') && !jwtSecret) {
-      return jsonResponse({ error: 'Authentication service is not configured' }, 503);
-    }
-
     // CORS Preflight
     if (request.method === 'OPTIONS') {
       return new Response(null, {
@@ -977,6 +972,11 @@ export default {
           'Access-Control-Allow-Headers': 'Content-Type, Authorization',
         },
       });
+    }
+
+    // Fail closed: never issue or accept tokens with an empty signing secret.
+    if (pathname.startsWith('/api/') && !jwtSecret) {
+      return jsonResponse({ error: 'Authentication service is not configured' }, 503);
     }
 
     // Initialize D1 database schema if needed
