@@ -3,6 +3,7 @@ import webPush from 'web-push';
 
 export interface Env {
   DB?: any;
+  REALTIME?: DurableObjectNamespace;
   JWT_SECRET: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
@@ -141,49 +142,38 @@ function generateInitialsAvatarSvg(name: string, keyForColor?: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
-// Active Realtime SSE Streams
+// Local SSE fallback is used only when the Durable Object binding is absent.
 let activeStreams: Array<{
   writer: WritableStreamDefaultWriter<Uint8Array>;
   encoder: TextEncoder;
   userId?: string;
 }> = [];
 
-async function broadcastEvent(type: string, data: any, targetUserIds?: string[]) {
-  const jsonString = JSON.stringify({ type, data, timestamp: new Date().toISOString() });
-  const payload = `data: ${jsonString}\n\n`;
-  const encoder = new TextEncoder();
-  const encoded = encoder.encode(payload);
-
+async function broadcastEvent(env: Env, type: string, data: any, targetUserIds?: string[]) {
+  const event = { type, data, timestamp: new Date().toISOString() };
+  if (env.REALTIME) {
+    try {
+      const hub = env.REALTIME.get(env.REALTIME.idFromName('aarvi-global'));
+      await hub.fetch('https://realtime.internal/broadcast', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event, targetUserIds }),
+      });
+      return;
+    } catch (error) {
+      console.error('[Realtime DO] broadcast failed; using isolate fallback:', error);
+    }
+  }
+  const encoded = new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
   const remaining: typeof activeStreams = [];
-  const disconnectedUserIds = new Set<string>();
-
   for (const client of activeStreams) {
     if (targetUserIds && client.userId && !targetUserIds.includes(client.userId)) {
       remaining.push(client);
       continue;
     }
-    try {
-      await client.writer.write(encoded);
-      remaining.push(client);
-    } catch {
-      if (client.userId) {
-        disconnectedUserIds.add(client.userId);
-      }
-    }
+    try { await client.writer.write(encoded); remaining.push(client); } catch {}
   }
   activeStreams = remaining;
-
-  // For disconnected users, if they have no remaining active streams, update presence
-  for (const uid of disconnectedUserIds) {
-    const stillConnected = activeStreams.some((c) => c.userId === uid);
-    if (!stillConnected) {
-      const nowIso = new Date().toISOString();
-      if (usersDb[uid]) {
-        usersDb[uid].status = 'offline';
-        usersDb[uid].lastSeen = nowIso;
-      }
-    }
-  }
 }
 
 let tablesInitialized = false;
@@ -918,6 +908,54 @@ async function saveD1Message(db: any, msg: ServerMessage, updatedAt?: string) {
   }
 }
 
+// Shared cross-isolate realtime fanout. A single Durable Object owns SSE streams.
+export class RealtimeHub {
+  private streams: Array<{ writer: WritableStreamDefaultWriter<Uint8Array>; userId: string }> = [];
+
+  constructor(private state: DurableObjectState, private env: Env) {}
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method === 'POST' && url.pathname === '/broadcast') {
+      const body: any = await request.json().catch(() => ({}));
+      const event = body?.event;
+      const targets: string[] | undefined = Array.isArray(body?.targetUserIds) ? body.targetUserIds : undefined;
+      if (!event || typeof event.type !== 'string') return new Response('Invalid event', { status: 400 });
+      const bytes = new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
+      const next: typeof this.streams = [];
+      for (const client of this.streams) {
+        if (targets && !targets.includes(client.userId)) { next.push(client); continue; }
+        try { await client.writer.write(bytes); next.push(client); } catch {}
+      }
+      this.streams = next;
+      return new Response('ok');
+    }
+    if (request.method === 'GET' && url.pathname === '/stream') {
+      const userId = url.searchParams.get('userId');
+      if (!userId) return new Response('Unauthorized', { status: 401 });
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      this.streams.push({ writer, userId });
+      const encoder = new TextEncoder();
+      writer.write(encoder.encode(`data: ${JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() })}\n\n`));
+      const keepAlive = async () => {
+        while (true) {
+          await new Promise((resolve) => setTimeout(resolve, 15000));
+          try { await writer.write(encoder.encode(': keepalive\n\n')); }
+          catch { this.streams = this.streams.filter((s) => s.writer !== writer); break; }
+        }
+      };
+      keepAlive().catch(() => {});
+      return new Response(readable, { headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-store',
+        'Connection': 'keep-alive',
+      }});
+    }
+    return new Response('Not found', { status: 404 });
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -1451,7 +1489,7 @@ export default {
         const members = rawMembers.filter((m): m is ServerUser => m !== null);
         const resChat = { ...newChat, members, unreadCount: 0 };
 
-        broadcastEvent('chat:new', { chat: resChat });
+        broadcastEvent(env, 'chat:new', { chat: resChat }, resChat.memberIds);
 
         return jsonResponse({ chat: resChat }, 201);
       }
@@ -1567,7 +1605,7 @@ export default {
         }
 
         try {
-          await broadcastEvent('message:new', { message: newMsg, chatId });
+          await broadcastEvent(env, 'message:new', { message: newMsg, chatId }, chat.memberIds);
         } catch (realtimeError) {
           console.error('[Realtime] message:new broadcast failed:', realtimeError);
         }
@@ -1603,7 +1641,7 @@ export default {
               return jsonResponse({ error: 'Cannot edit message from another user' }, 403);
             }
             await env.DB.prepare('UPDATE messages SET text = ?, is_edited = 1, updated_at = ? WHERE id = ?').bind(text, new Date().toISOString(), messageId).run();
-            broadcastEvent('message:edit', { chatId: msgRow.chat_id, messageId, text, isEdited: true });
+            broadcastEvent(env, 'message:edit', { chatId: msgRow.chat_id, messageId, text, isEdited: true });
             return jsonResponse({ success: true, messageId, text });
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Edit failed' }, 500);
@@ -1629,7 +1667,7 @@ export default {
             const msgRow: any = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(messageId).first();
             if (msgRow && deleteForEveryone) {
               await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(messageId).run();
-              broadcastEvent('message:delete', { chatId: msgRow.chat_id, messageId, deleteForEveryone: true });
+              broadcastEvent(env, 'message:delete', { chatId: msgRow.chat_id, messageId, deleteForEveryone: true });
             }
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Delete failed' }, 500);
@@ -1673,7 +1711,7 @@ export default {
             await env.DB.prepare('UPDATE messages SET reactions_json = ?, updated_at = ? WHERE id = ?')
               .bind(JSON.stringify(reactions), new Date().toISOString(), messageId).run();
 
-            broadcastEvent('message:react', { chatId: msgRow.chat_id, messageId, reactions });
+            broadcastEvent(env, 'message:react', { chatId: msgRow.chat_id, messageId, reactions });
             return jsonResponse({ success: true, reactions });
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Reaction failed' }, 500);
@@ -1691,7 +1729,7 @@ export default {
         const messageId = body.messageId;
 
         if (chatId) {
-          broadcastEvent('chat:pin_message', { chatId, pinnedMessageId: messageId });
+          broadcastEvent(env, 'chat:pin_message', { chatId, pinnedMessageId: messageId });
         }
 
         return jsonResponse({ success: true, pinnedMessageId: messageId });
@@ -1734,7 +1772,7 @@ export default {
         // Incremental /api/sync also carries the updated status, so the
         // receipt remains reliable across Cloudflare Worker instances.
         try {
-          await broadcastEvent('message:read', {
+          await broadcastEvent(env, 'message:read', {
             chatId,
             userId: currentUserId,
             readMessageIds
@@ -1783,7 +1821,7 @@ export default {
           }
 
           // SSE remains the instant path when both clients share a Worker instance.
-          broadcastEvent('typing:change', {
+          broadcastEvent(env, 'typing:change', {
             chatId,
             userId: decodedUser.id,
             userName: decodedUser.name,
@@ -1861,7 +1899,7 @@ export default {
           } catch {}
         }
 
-        broadcastEvent('presence:change', { userId: currentUserId, status: newStatus, lastSeen });
+        broadcastEvent(env, 'presence:change', { userId: currentUserId, status: newStatus, lastSeen });
         return jsonResponse({ success: true, status: newStatus, lastSeen });
       }
 
@@ -2002,6 +2040,10 @@ export default {
 
       // 19. Realtime SSE Event Stream
       if (pathname === '/api/realtime' || pathname === '/api/realtime/stream') {
+        if (env.REALTIME && decodedUser?.id) {
+          const hub = env.REALTIME.get(env.REALTIME.idFromName('aarvi-global'));
+          return hub.fetch('https://realtime.internal/stream?userId=' + encodeURIComponent(decodedUser.id));
+        }
         const { readable, writable } = new TransformStream();
         const writer = writable.getWriter();
         const encoder = new TextEncoder();
@@ -2024,7 +2066,7 @@ export default {
                 .bind('online', nowIso, Date.now(), currentUserId).run();
             } catch {}
           }
-          broadcastEvent('presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
+          broadcastEvent(env, 'presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
         }
 
         // Without this, no bytes flow on an idle connection and the
