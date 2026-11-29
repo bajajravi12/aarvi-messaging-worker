@@ -13,9 +13,9 @@ export interface Env {
   };
 }
 
-const DEFAULT_VAPID_PUBLIC_KEY = 'BI_i_mvWL_HWGZ4dk-hodyqyi7bi5hR4hVIaHQDb3ZbEyE2oE2PVeAYy61D1F23EpOwGi-mzJk8sBbptgdB3dJQ';
-const DEFAULT_VAPID_PRIVATE_KEY = 'olBy0P3ldKvbfSnJFZPz9EbXmVBxIWZ-fLFQO1o4_u4';
-const DEFAULT_VAPID_SUBJECT = 'mailto:admin@aarvi.app';
+const DEFAULT_VAPID_PUBLIC_KEY = '';
+const DEFAULT_VAPID_PRIVATE_KEY = '';
+const DEFAULT_VAPID_SUBJECT = '';
 
 // D1 indexes keep incremental sync from scanning the entire messages table
 // once per chat on every poll. This cache is per Worker isolate; IF NOT EXISTS
@@ -960,7 +960,7 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
-    const jwtSecret = env.JWT_SECRET || 'aarvi-secure-e2ee-jwt-secret-key-2026';
+    const jwtSecret = env.JWT_SECRET || '';
 
     // CORS Preflight
     if (request.method === 'OPTIONS') {
