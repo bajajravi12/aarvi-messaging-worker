@@ -1498,7 +1498,7 @@ export default {
         const members = rawMembers.filter((m): m is ServerUser => m !== null);
         const resChat = { ...newChat, members, unreadCount: 0 };
 
-        broadcastEvent(env, 'chat:new', { chat: resChat }, resChat.memberIds);
+        await broadcastEvent(env, 'chat:new', { chat: resChat }, resChat.memberIds);
 
         return jsonResponse({ chat: resChat }, 201);
       }
@@ -1913,7 +1913,7 @@ export default {
           } catch {}
         }
 
-        broadcastEvent(env, 'presence:change', { userId: currentUserId, status: newStatus, lastSeen });
+        await broadcastEvent(env, 'presence:change', { userId: currentUserId, status: newStatus, lastSeen });
         return jsonResponse({ success: true, status: newStatus, lastSeen });
       }
 
@@ -2081,7 +2081,7 @@ export default {
                 .bind('online', nowIso, Date.now(), currentUserId).run();
             } catch {}
           }
-          broadcastEvent(env, 'presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
+          await broadcastEvent(env, 'presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
         }
 
         // Without this, no bytes flow on an idle connection and the
