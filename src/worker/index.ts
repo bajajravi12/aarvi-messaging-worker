@@ -3,7 +3,7 @@ import webPush from 'web-push';
 
 export interface Env {
   DB?: any;
-  REALTIME?: DurableObjectNamespace;
+  REALTIME?: any;
   JWT_SECRET: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
@@ -916,7 +916,7 @@ async function saveD1Message(db: any, msg: ServerMessage, updatedAt?: string) {
 export class RealtimeHub {
   private streams: Array<{ writer: WritableStreamDefaultWriter<Uint8Array>; userId: string }> = [];
 
-  constructor(private state: DurableObjectState, private env: Env) {}
+  constructor(private state: any, private env: Env) {}
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
