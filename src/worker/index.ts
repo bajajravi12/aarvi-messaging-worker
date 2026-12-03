@@ -1385,6 +1385,10 @@ export default {
           return jsonResponse({ error: 'Unauthorized' }, 401);
         }
         const currentUserId = decodedUser.id;
+        // Capture a server-side cursor before reading the chat snapshot. The
+        // client can use it for incremental catch-up without issuing a second
+        // full /api/sync snapshot (which repeats chat/member/unread queries).
+        const snapshotTimestamp = new Date().toISOString();
 
         let responseChats: any[] = [];
         if (env.DB) {
@@ -1415,7 +1419,7 @@ export default {
           }).filter(Boolean);
         }
 
-        return jsonResponse({ chats: responseChats });
+        return jsonResponse({ chats: responseChats, timestamp: snapshotTimestamp });
       }
 
       // 7. Create Chat
