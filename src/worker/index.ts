@@ -3,6 +3,7 @@ import webPush from 'web-push';
 
 export interface Env {
   DB?: any;
+  REALTIME?: any;
   JWT_SECRET: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
@@ -12,9 +13,9 @@ export interface Env {
   };
 }
 
-const DEFAULT_VAPID_PUBLIC_KEY = 'BI_i_mvWL_HWGZ4dk-hodyqyi7bi5hR4hVIaHQDb3ZbEyE2oE2PVeAYy61D1F23EpOwGi-mzJk8sBbptgdB3dJQ';
-const DEFAULT_VAPID_PRIVATE_KEY = 'olBy0P3ldKvbfSnJFZPz9EbXmVBxIWZ-fLFQO1o4_u4';
-const DEFAULT_VAPID_SUBJECT = 'mailto:admin@aarvi.app';
+const DEFAULT_VAPID_PUBLIC_KEY = '';
+const DEFAULT_VAPID_PRIVATE_KEY = '';
+const DEFAULT_VAPID_SUBJECT = '';
 
 // D1 indexes keep incremental sync from scanning the entire messages table
 // once per chat on every poll. This cache is per Worker isolate; IF NOT EXISTS
@@ -31,6 +32,9 @@ async function ensureD1SyncIndexes(db: any): Promise<void> {
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_iso_date ON messages (chat_id, iso_date)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages (chat_id, sender_id, status)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_status_sender ON messages (chat_id, status, sender_id)'),
+        // Idempotency lookup used by every retried message send. Without this
+        // composite index SQLite may scan the full messages table.
+        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_client_sender ON messages (client_msg_id, sender_id)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_chat_members_user_id_chat_id ON chat_members (user_id, chat_id)')
       ]);
       d1SyncIndexesReady = true;
@@ -141,49 +145,38 @@ function generateInitialsAvatarSvg(name: string, keyForColor?: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
-// Active Realtime SSE Streams
+// Local SSE fallback is used only when the Durable Object binding is absent.
 let activeStreams: Array<{
   writer: WritableStreamDefaultWriter<Uint8Array>;
   encoder: TextEncoder;
   userId?: string;
 }> = [];
 
-async function broadcastEvent(type: string, data: any, targetUserIds?: string[]) {
-  const jsonString = JSON.stringify({ type, data, timestamp: new Date().toISOString() });
-  const payload = `data: ${jsonString}\n\n`;
-  const encoder = new TextEncoder();
-  const encoded = encoder.encode(payload);
-
+async function broadcastEvent(env: Env, type: string, data: any, targetUserIds?: string[]) {
+  const event = { type, data, timestamp: new Date().toISOString() };
+  if (env.REALTIME) {
+    try {
+      const hub = env.REALTIME.get(env.REALTIME.idFromName('aarvi-global'));
+      await hub.fetch('https://realtime.internal/broadcast', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event, targetUserIds }),
+      });
+      return;
+    } catch (error) {
+      console.error('[Realtime DO] broadcast failed; using isolate fallback:', error);
+    }
+  }
+  const encoded = new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
   const remaining: typeof activeStreams = [];
-  const disconnectedUserIds = new Set<string>();
-
   for (const client of activeStreams) {
     if (targetUserIds && client.userId && !targetUserIds.includes(client.userId)) {
       remaining.push(client);
       continue;
     }
-    try {
-      await client.writer.write(encoded);
-      remaining.push(client);
-    } catch {
-      if (client.userId) {
-        disconnectedUserIds.add(client.userId);
-      }
-    }
+    try { await client.writer.write(encoded); remaining.push(client); } catch {}
   }
   activeStreams = remaining;
-
-  // For disconnected users, if they have no remaining active streams, update presence
-  for (const uid of disconnectedUserIds) {
-    const stillConnected = activeStreams.some((c) => c.userId === uid);
-    if (!stillConnected) {
-      const nowIso = new Date().toISOString();
-      if (usersDb[uid]) {
-        usersDb[uid].status = 'offline';
-        usersDb[uid].lastSeen = nowIso;
-      }
-    }
-  }
 }
 
 let tablesInitialized = false;
@@ -262,6 +255,11 @@ async function ensureTables(db: any) {
       // Without these, every "WHERE chat_id = ?" query did a full table scan.
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_id_iso ON messages(chat_id, iso_date);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_status ON messages(chat_id, status);`),
+      // Composite index supports unread-count filters without scanning all
+      // messages in each chat.
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages(chat_id, sender_id, status);`),
+      // Supports the idempotency lookup for retried outgoing messages.
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_client_sender ON messages(client_msg_id, sender_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);`)
@@ -279,18 +277,19 @@ async function ensureTables(db: any) {
         await db.prepare(
           `ALTER TABLE messages ADD COLUMN updated_at TEXT`
         ).run();
+
+        // Backfill only when the column is first added. Running this UPDATE
+        // on every cold Worker isolate can consume D1 writes repeatedly.
+        await db.prepare(
+          `UPDATE messages
+           SET updated_at = COALESCE(updated_at, iso_date)
+           WHERE updated_at IS NULL`
+        ).run();
       }
 
       await db.prepare(
         `CREATE INDEX IF NOT EXISTS idx_messages_chat_updated
          ON messages(chat_id, updated_at)`
-      ).run();
-
-      // Backfill legacy rows so incremental sync can see old messages too.
-      await db.prepare(
-        `UPDATE messages
-         SET updated_at = COALESCE(updated_at, iso_date)
-         WHERE updated_at IS NULL`
       ).run();
     } catch (migrationError) {
       console.error('Messages updated_at migration failed:', migrationError);
@@ -373,6 +372,10 @@ async function sendWorkerWebPushToRecipients(env: Env, chatId: string, senderId:
   const vapidPublic = env.VAPID_PUBLIC_KEY || DEFAULT_VAPID_PUBLIC_KEY;
   const vapidPrivate = env.VAPID_PRIVATE_KEY || DEFAULT_VAPID_PRIVATE_KEY;
   const vapidSubject = env.VAPID_SUBJECT || DEFAULT_VAPID_SUBJECT;
+  if (!vapidPublic || !vapidPrivate || !vapidSubject) {
+    console.warn('[Worker Push] VAPID credentials are not configured; skipping push delivery.');
+    return;
+  }
 
   const payload = JSON.stringify({
     title: `AARVI: ${senderName}`,
@@ -637,55 +640,144 @@ async function findExistingD1Chat(db: any, user1Id: string, user2Id: string, isS
 async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
   if (!db) return [];
   try {
-    const memberRows: any = await db.prepare(
-      'SELECT chat_id FROM chat_members WHERE user_id = ?'
-    ).bind(userId).all();
+    // Fetch the user's chat rows and latest-message preview in one indexed
+    // query instead of issuing chat + members + latest-message queries per chat.
+    const chatRows: any = await db.prepare(`
+      SELECT
+        c.*,
+        lm.id AS last_message_id,
+        lm.client_msg_id AS last_message_client_msg_id,
+        lm.chat_id AS last_message_chat_id,
+        lm.sender_id AS last_message_sender_id,
+        lm.sender_name AS last_message_sender_name,
+        lm.text AS last_message_text,
+        lm.timestamp AS last_message_timestamp,
+        lm.iso_date AS last_message_iso_date,
+        lm.status AS last_message_status,
+        lm.media_url AS last_message_media_url,
+        lm.media_type AS last_message_media_type,
+        lm.reply_to_id AS last_message_reply_to_id,
+        lm.reply_to_text AS last_message_reply_to_text,
+        lm.reactions_json AS last_message_reactions_json,
+        lm.is_encrypted AS last_message_is_encrypted,
+        lm.is_edited AS last_message_is_edited,
+        (
+          SELECT COUNT(*)
+          FROM messages unread
+          WHERE unread.chat_id = c.id
+            AND unread.sender_id != ?
+            AND unread.status IN ('sent', 'delivered', 'sending')
+        ) AS unread_count
+      FROM chat_members mine
+      JOIN chats c ON c.id = mine.chat_id
+      LEFT JOIN messages lm ON lm.id = (
+        SELECT newest.id
+        FROM messages newest
+        WHERE newest.chat_id = c.id
+        ORDER BY newest.iso_date DESC
+        LIMIT 1
+      )
+      WHERE mine.user_id = ?
+    `).bind(userId, userId).all();
 
-    if (!memberRows || !memberRows.results || memberRows.results.length === 0) {
-      return [];
+    const rows = chatRows?.results || [];
+    if (rows.length === 0) return [];
+
+    // Load participants and their profiles for all of this user's chats
+    // with one indexed join and one bind parameter (no per-chat user reads).
+    const memberRows: any = await db.prepare(`
+      SELECT cm.chat_id, cm.user_id AS member_user_id, u.*
+      FROM chat_members mine
+      JOIN chat_members cm ON cm.chat_id = mine.chat_id
+      LEFT JOIN users u ON u.id = cm.user_id
+      WHERE mine.user_id = ?
+    `).bind(userId).all();
+
+    const membersByChat: Record<string, ServerUser[]> = {};
+    const memberIdsByChat: Record<string, string[]> = {};
+    for (const row of (memberRows?.results || [])) {
+      (memberIdsByChat[row.chat_id] ||= []).push(row.member_user_id);
+      if (!row.id) continue;
+      const member: ServerUser = {
+        id: row.id,
+        name: row.name || '',
+        username: row.username || '',
+        avatar: row.avatar || generateInitialsAvatarSvg(row.name || '', row.username || ''),
+        bio: row.bio || '',
+        publicKey: row.public_key || '',
+        pinHash: row.pin_hash || '',
+        isVerified: Boolean(row.is_verified),
+        status: (row.status as any) || 'offline',
+        lastSeen: row.last_seen || '',
+      };
+      usersDb[member.id] = member;
+      (membersByChat[row.chat_id] ||= []).push(member);
     }
 
     const responseChats: any[] = [];
-    for (const r of memberRows.results) {
-      const cId = r.chat_id;
-      const chat = await getD1ChatById(db, cId);
-      if (!chat) continue;
+    for (const row of rows) {
+      const memberIds = memberIdsByChat[row.id] || [];
+      const members = membersByChat[row.id] || [];
+      const isGroup = Boolean(row.is_group);
+      const isSecret = Boolean(row.is_secret);
+      let displayName = row.name || '';
+      let displayAvatar = row.avatar || '';
+      const otherUser = members.find((member) => member.id !== userId);
 
-      const rawMembers = await Promise.all(chat.memberIds.map((mId) => getFullUser(db, mId)));
-      const members = rawMembers.filter((m): m is ServerUser => m !== null);
-
-      let displayName = chat.name;
-      let displayAvatar = chat.avatar;
-
-      if (!chat.isGroup && !chat.isSecret) {
-        const otherUser = members.find((m) => m.id !== userId);
-        // If a direct-chat participant was deleted from users, don't show the
-        // orphaned conversation under a misleading/fallback name.
+      if (!isGroup && !isSecret) {
+        // Preserve existing behaviour: don't display a direct chat if its
+        // other participant no longer exists.
         if (!otherUser) continue;
         displayName = otherUser.name;
         displayAvatar = otherUser.avatar || generateInitialsAvatarSvg(otherUser.name, otherUser.username);
-      } else if (chat.isSecret) {
-        const otherUser = members.find((m) => m.id !== userId);
-        if (otherUser) {
-          displayName = `🔒 Secret Vault (${otherUser.name})`;
-          displayAvatar = otherUser.avatar;
-        }
+      } else if (isSecret && otherUser) {
+        displayName = `🔒 Secret Vault (${otherUser.name})`;
+        displayAvatar = otherUser.avatar;
       }
 
-      let unreadCount = 0;
-      try {
-        const unreadRow: any = await db.prepare(
-          `SELECT COUNT(*) as cnt FROM messages WHERE chat_id = ? AND sender_id != ? AND status IN ('sent', 'delivered', 'sending')`
-        ).bind(cId, userId).first();
-        if (unreadRow) unreadCount = Number(unreadRow.cnt || 0);
-      } catch {}
+      let lastMessage: ServerMessage | undefined;
+      if (row.last_message_id) {
+        lastMessage = {
+          id: row.last_message_id,
+          clientMsgId: row.last_message_client_msg_id,
+          chatId: row.last_message_chat_id,
+          senderId: row.last_message_sender_id,
+          senderName: row.last_message_sender_name,
+          text: row.last_message_text,
+          timestamp: row.last_message_timestamp,
+          isoDate: row.last_message_iso_date,
+          status: row.last_message_status || 'sent',
+          mediaUrl: row.last_message_media_url,
+          mediaType: row.last_message_media_type,
+          replyToId: row.last_message_reply_to_id,
+          replyToText: row.last_message_reply_to_text,
+          reactions: parseReactionsJson(row.last_message_reactions_json),
+          isEncrypted: Boolean(row.last_message_is_encrypted),
+          isEdited: Boolean(row.last_message_is_edited),
+        };
+      }
+
+      const chat: ServerChat = {
+        id: row.id,
+        name: row.name,
+        avatar: row.avatar || '',
+        isGroup,
+        isSecret,
+        encryptionFingerprint: row.encryption_fingerprint || 'KEY-AARVI-PROT',
+        selfDestructTimer: row.self_destruct_timer || 0,
+        memberIds,
+        lastMessage,
+        createdAt: row.created_at || new Date().toISOString(),
+        pinnedMessageId: null,
+      };
+      chatsDb[row.id] = chat;
 
       responseChats.push({
         ...chat,
         name: displayName,
         avatar: displayAvatar,
         members,
-        unreadCount,
+        unreadCount: Number(row.unread_count || 0),
         pinned: false,
       });
     }
@@ -914,11 +1006,59 @@ async function saveD1Message(db: any, msg: ServerMessage, updatedAt?: string) {
   }
 }
 
+// Shared cross-isolate realtime fanout. A single Durable Object owns SSE streams.
+export class RealtimeHub {
+  private streams: Array<{ writer: WritableStreamDefaultWriter<Uint8Array>; userId: string }> = [];
+
+  constructor(private state: any, private env: Env) {}
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (request.method === 'POST' && url.pathname === '/broadcast') {
+      const body: any = await request.json().catch(() => ({}));
+      const event = body?.event;
+      const targets: string[] | undefined = Array.isArray(body?.targetUserIds) ? body.targetUserIds : undefined;
+      if (!event || typeof event.type !== 'string') return new Response('Invalid event', { status: 400 });
+      const bytes = new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`);
+      const next: typeof this.streams = [];
+      for (const client of this.streams) {
+        if (targets && !targets.includes(client.userId)) { next.push(client); continue; }
+        try { await client.writer.write(bytes); next.push(client); } catch {}
+      }
+      this.streams = next;
+      return new Response('ok');
+    }
+    if (request.method === 'GET' && url.pathname === '/stream') {
+      const userId = url.searchParams.get('userId');
+      if (!userId) return new Response('Unauthorized', { status: 401 });
+      const { readable, writable } = new TransformStream();
+      const writer = writable.getWriter();
+      this.streams.push({ writer, userId });
+      const encoder = new TextEncoder();
+      writer.write(encoder.encode(`data: ${JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() })}\n\n`));
+      const keepAlive = async () => {
+        while (true) {
+          await new Promise((resolve) => setTimeout(resolve, 15000));
+          try { await writer.write(encoder.encode(': keepalive\n\n')); }
+          catch { this.streams = this.streams.filter((s) => s.writer !== writer); break; }
+        }
+      };
+      keepAlive().catch(() => {});
+      return new Response(readable, { headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache, no-store',
+        'Connection': 'keep-alive',
+      }});
+    }
+    return new Response('Not found', { status: 404 });
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
-    const jwtSecret = env.JWT_SECRET || 'aarvi-secure-e2ee-jwt-secret-key-2026';
+    const jwtSecret = env.JWT_SECRET || '';
 
     // CORS Preflight
     if (request.method === 'OPTIONS') {
@@ -930,6 +1070,11 @@ export default {
           'Access-Control-Allow-Headers': 'Content-Type, Authorization',
         },
       });
+    }
+
+    // Fail closed: never issue or accept tokens with an empty signing secret.
+    if (pathname.startsWith('/api/') && !jwtSecret) {
+      return jsonResponse({ error: 'Authentication service is not configured' }, 503);
     }
 
     // Initialize D1 database schema if needed
@@ -1334,6 +1479,10 @@ export default {
           return jsonResponse({ error: 'Unauthorized' }, 401);
         }
         const currentUserId = decodedUser.id;
+        // Capture a server-side cursor before reading the chat snapshot. The
+        // client can use it for incremental catch-up without issuing a second
+        // full /api/sync snapshot (which repeats chat/member/unread queries).
+        const snapshotTimestamp = new Date().toISOString();
 
         let responseChats: any[] = [];
         if (env.DB) {
@@ -1364,7 +1513,7 @@ export default {
           }).filter(Boolean);
         }
 
-        return jsonResponse({ chats: responseChats });
+        return jsonResponse({ chats: responseChats, timestamp: snapshotTimestamp });
       }
 
       // 7. Create Chat
@@ -1447,7 +1596,7 @@ export default {
         const members = rawMembers.filter((m): m is ServerUser => m !== null);
         const resChat = { ...newChat, members, unreadCount: 0 };
 
-        broadcastEvent('chat:new', { chat: resChat });
+        await broadcastEvent(env, 'chat:new', { chat: resChat }, resChat.memberIds);
 
         return jsonResponse({ chat: resChat }, 201);
       }
@@ -1563,7 +1712,7 @@ export default {
         }
 
         try {
-          await broadcastEvent('message:new', { message: newMsg, chatId });
+          await broadcastEvent(env, 'message:new', { message: newMsg, chatId }, chat.memberIds);
         } catch (realtimeError) {
           console.error('[Realtime] message:new broadcast failed:', realtimeError);
         }
@@ -1599,7 +1748,8 @@ export default {
               return jsonResponse({ error: 'Cannot edit message from another user' }, 403);
             }
             await env.DB.prepare('UPDATE messages SET text = ?, is_edited = 1, updated_at = ? WHERE id = ?').bind(text, new Date().toISOString(), messageId).run();
-            broadcastEvent('message:edit', { chatId: msgRow.chat_id, messageId, text, isEdited: true });
+            const eventChat = await getD1ChatById(env.DB, msgRow.chat_id);
+            if (eventChat) await broadcastEvent(env, 'message:edit', { chatId: msgRow.chat_id, messageId, text, isEdited: true }, eventChat.memberIds);
             return jsonResponse({ success: true, messageId, text });
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Edit failed' }, 500);
@@ -1625,7 +1775,8 @@ export default {
             const msgRow: any = await env.DB.prepare('SELECT * FROM messages WHERE id = ?').bind(messageId).first();
             if (msgRow && deleteForEveryone) {
               await env.DB.prepare('DELETE FROM messages WHERE id = ?').bind(messageId).run();
-              broadcastEvent('message:delete', { chatId: msgRow.chat_id, messageId, deleteForEveryone: true });
+              const eventChat = await getD1ChatById(env.DB, msgRow.chat_id);
+              if (eventChat) await broadcastEvent(env, 'message:delete', { chatId: msgRow.chat_id, messageId, deleteForEveryone: true }, eventChat.memberIds);
             }
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Delete failed' }, 500);
@@ -1669,7 +1820,8 @@ export default {
             await env.DB.prepare('UPDATE messages SET reactions_json = ?, updated_at = ? WHERE id = ?')
               .bind(JSON.stringify(reactions), new Date().toISOString(), messageId).run();
 
-            broadcastEvent('message:react', { chatId: msgRow.chat_id, messageId, reactions });
+            const eventChat = await getD1ChatById(env.DB, msgRow.chat_id);
+            if (eventChat) await broadcastEvent(env, 'message:react', { chatId: msgRow.chat_id, messageId, reactions }, eventChat.memberIds);
             return jsonResponse({ success: true, reactions });
           } catch (e: any) {
             return jsonResponse({ error: e?.message || 'Reaction failed' }, 500);
@@ -1687,7 +1839,8 @@ export default {
         const messageId = body.messageId;
 
         if (chatId) {
-          broadcastEvent('chat:pin_message', { chatId, pinnedMessageId: messageId });
+          const eventChat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
+          if (eventChat) await broadcastEvent(env, 'chat:pin_message', { chatId, pinnedMessageId: messageId }, eventChat.memberIds);
         }
 
         return jsonResponse({ success: true, pinnedMessageId: messageId });
@@ -1730,11 +1883,14 @@ export default {
         // Incremental /api/sync also carries the updated status, so the
         // receipt remains reliable across Cloudflare Worker instances.
         try {
-          await broadcastEvent('message:read', {
-            chatId,
-            userId: currentUserId,
-            readMessageIds
-          });
+          const eventChat = env.DB ? await getD1ChatById(env.DB, chatId) : chatsDb[chatId];
+          if (eventChat) {
+            await broadcastEvent(env, 'message:read', {
+              chatId,
+              userId: currentUserId,
+              readMessageIds
+            }, eventChat.memberIds);
+          }
         } catch (realtimeError) {
           console.error('[Realtime] message:read broadcast failed:', realtimeError);
         }
@@ -1779,7 +1935,7 @@ export default {
           }
 
           // SSE remains the instant path when both clients share a Worker instance.
-          broadcastEvent('typing:change', {
+          await broadcastEvent(env, 'typing:change', {
             chatId,
             userId: decodedUser.id,
             userName: decodedUser.name,
@@ -1807,10 +1963,9 @@ export default {
 
         try {
           const now = Date.now();
-          await env.DB.prepare(
-            'DELETE FROM typing_status WHERE chat_id = ? AND expires_at <= ?'
-          ).bind(chatId, now).run();
-
+          // Expired typing rows are ignored by the SELECT. Avoid a DELETE on
+          // every typing-status poll; the primary key keeps rows bounded per
+          // chat/user and POST false removes the user's row.
           const row: any = await env.DB.prepare(
             `SELECT user_id, user_name, expires_at
              FROM typing_status
@@ -1829,6 +1984,49 @@ export default {
           console.warn('[Typing] Failed to read typing state:', e);
           return jsonResponse({ typing: null });
         }
+      }
+
+      // 16. Presence lookup: only users sharing chats with the requester are visible.
+      if (pathname === '/api/presence' && request.method === 'GET') {
+        if (!decodedUser) return jsonResponse({ error: 'Unauthorized' }, 401);
+        const requesterId = decodedUser.id;
+        const requestedIds = (url.searchParams.get('userIds') || '')
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean)
+          .slice(0, 200);
+
+        if (env.DB) {
+          try {
+            let query = `SELECT DISTINCT u.id AS userId, COALESCE(u.status, 'offline') AS status,
+              COALESCE(u.last_seen, '') AS lastSeen
+              FROM users u
+              INNER JOIN chat_members target ON target.user_id = u.id
+              INNER JOIN chat_members mine ON mine.chat_id = target.chat_id
+              WHERE mine.user_id = ? AND u.id != ?`;
+            const binds: any[] = [requesterId, requesterId];
+            if (requestedIds.length) {
+              query += ` AND u.id IN (${requestedIds.map(() => '?').join(',')})`;
+              binds.push(...requestedIds);
+            }
+            const rows = await env.DB.prepare(query).bind(...binds).all();
+            return jsonResponse({ presence: rows?.results || [] });
+          } catch (error) {
+            console.warn('[Presence] GET failed:', error);
+            return jsonResponse({ presence: [] });
+          }
+        }
+
+        const allowed = new Set(
+          Object.values(chatsDb)
+            .filter((chat) => chat.memberIds.includes(requesterId))
+            .flatMap((chat) => chat.memberIds)
+        );
+        const presence = Object.values(usersDb)
+          .filter((user) => user.id !== requesterId && allowed.has(user.id) &&
+            (!requestedIds.length || requestedIds.includes(user.id)))
+          .map((user) => ({ userId: user.id, status: user.status || 'offline', lastSeen: user.lastSeen || '' }));
+        return jsonResponse({ presence });
       }
 
       // 16. Presence Status Update
@@ -1858,7 +2056,7 @@ export default {
           } catch {}
         }
 
-        broadcastEvent('presence:change', { userId: currentUserId, status: newStatus, lastSeen });
+        await broadcastEvent(env, 'presence:change', { userId: currentUserId, status: newStatus, lastSeen });
         return jsonResponse({ success: true, status: newStatus, lastSeen });
       }
 
@@ -1894,16 +2092,45 @@ export default {
             // Incremental sync: cheaply find which chats the user is in,
             // then only do the expensive per-chat work (members + unread
             // count) for chats that actually have new messages.
-            const memberRows: any = await env.DB.prepare(
-              'SELECT chat_id FROM chat_members WHERE user_id = ?'
-            ).bind(currentUserId).all();
-            const chatIds: string[] = (memberRows?.results || []).map((r: any) => r.chat_id);
+            // Single indexed query discovers all changed messages across the user's chats.
+            // The old implementation ran one message query per chat every poll,
+            // even when no conversation had changed.
+            const changedRows: any = await env.DB.prepare(
+              `SELECT m.*
+               FROM messages m
+               JOIN chat_members cm ON cm.chat_id = m.chat_id
+               WHERE cm.user_id = ?
+                 AND m.updated_at > ?
+                 AND m.updated_at <= ?
+               ORDER BY m.updated_at ASC, m.iso_date ASC`
+            ).bind(currentUserId, since, syncCutoff).all();
+
+            const messagesByChat: Record<string, ServerMessage[]> = {};
+            for (const m of (changedRows?.results || [])) {
+              const msg: ServerMessage = {
+                id: m.id,
+                clientMsgId: m.client_msg_id,
+                chatId: m.chat_id,
+                senderId: m.sender_id,
+                senderName: m.sender_name,
+                text: m.text,
+                timestamp: m.timestamp,
+                isoDate: m.iso_date,
+                status: m.status || 'sent',
+                mediaUrl: m.media_url,
+                mediaType: m.media_type,
+                replyToId: m.reply_to_id,
+                replyToText: m.reply_to_text,
+                reactions: parseReactionsJson(m.reactions_json),
+                isEncrypted: Boolean(m.is_encrypted),
+                isEdited: Boolean(m.is_edited),
+              };
+              (messagesByChat[m.chat_id] ||= []).push(msg);
+            }
 
             const changedChats: any[] = [];
-            for (const cId of chatIds) {
-              const newMsgs = await getD1NewMessagesForChat(env.DB, cId, since, syncCutoff);
-              if (newMsgs.length === 0) continue; // nothing changed — skip entirely
-
+            for (const cId of Object.keys(messagesByChat)) {
+              const newMsgs = messagesByChat[cId];
               const chat = await getD1ChatById(env.DB, cId);
               if (!chat) continue;
 
@@ -1914,7 +2141,6 @@ export default {
               let displayAvatar = chat.avatar;
               if (!chat.isGroup && !chat.isSecret) {
                 const otherUser = members.find((m) => m.id !== currentUserId);
-                // Ignore orphaned direct chats after a user is removed from D1.
                 if (!otherUser) continue;
                 displayName = otherUser.name;
                 displayAvatar = otherUser.avatar || generateInitialsAvatarSvg(otherUser.name, otherUser.username);
@@ -1971,6 +2197,29 @@ export default {
 
       // 19. Realtime SSE Event Stream
       if (pathname === '/api/realtime' || pathname === '/api/realtime/stream') {
+        if (!decodedUser?.id) return jsonResponse({ error: 'Unauthorized' }, 401);
+        if (env.REALTIME && decodedUser?.id) {
+          const currentUserId = decodedUser.id;
+          const nowIso = new Date().toISOString();
+          if (usersDb[currentUserId]) {
+            usersDb[currentUserId].status = 'online';
+            usersDb[currentUserId].lastSeen = nowIso;
+          }
+          if (env.DB) {
+            try {
+              await env.DB.prepare('UPDATE users SET status = ?, last_seen = ?, last_active_timestamp = ? WHERE id = ?')
+                .bind('online', nowIso, Date.now(), currentUserId).run();
+            } catch (error) {
+              console.warn('[Presence] SSE connect status update failed:', error);
+            }
+          }
+          const hub = env.REALTIME.get(env.REALTIME.idFromName('aarvi-global'));
+          const streamResponse = await hub.fetch('https://realtime.internal/stream?userId=' + encodeURIComponent(currentUserId));
+          // Stream is registered before broadcasting so all existing clients receive
+          // this presence event, and this client receives subsequent updates.
+          await broadcastEvent(env, 'presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
+          return streamResponse;
+        }
         const { readable, writable } = new TransformStream();
         const writer = writable.getWriter();
         const encoder = new TextEncoder();
@@ -1993,7 +2242,7 @@ export default {
                 .bind('online', nowIso, Date.now(), currentUserId).run();
             } catch {}
           }
-          broadcastEvent('presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
+          await broadcastEvent(env, 'presence:change', { userId: currentUserId, status: 'online', lastSeen: nowIso });
         }
 
         // Without this, no bytes flow on an idle connection and the
