@@ -640,55 +640,153 @@ async function findExistingD1Chat(db: any, user1Id: string, user2Id: string, isS
 async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
   if (!db) return [];
   try {
-    const memberRows: any = await db.prepare(
-      'SELECT chat_id FROM chat_members WHERE user_id = ?'
-    ).bind(userId).all();
+    // Fetch the user's chat rows and latest-message preview in one indexed
+    // query instead of issuing chat + members + latest-message queries per chat.
+    const chatRows: any = await db.prepare(`
+      SELECT
+        c.*,
+        lm.id AS last_message_id,
+        lm.client_msg_id AS last_message_client_msg_id,
+        lm.chat_id AS last_message_chat_id,
+        lm.sender_id AS last_message_sender_id,
+        lm.sender_name AS last_message_sender_name,
+        lm.text AS last_message_text,
+        lm.timestamp AS last_message_timestamp,
+        lm.iso_date AS last_message_iso_date,
+        lm.status AS last_message_status,
+        lm.media_url AS last_message_media_url,
+        lm.media_type AS last_message_media_type,
+        lm.reply_to_id AS last_message_reply_to_id,
+        lm.reply_to_text AS last_message_reply_to_text,
+        lm.reactions_json AS last_message_reactions_json,
+        lm.is_encrypted AS last_message_is_encrypted,
+        lm.is_edited AS last_message_is_edited
+      FROM chat_members mine
+      JOIN chats c ON c.id = mine.chat_id
+      LEFT JOIN messages lm ON lm.id = (
+        SELECT newest.id
+        FROM messages newest
+        WHERE newest.chat_id = c.id
+        ORDER BY newest.iso_date DESC
+        LIMIT 1
+      )
+      WHERE mine.user_id = ?
+    `).bind(userId).all();
 
-    if (!memberRows || !memberRows.results || memberRows.results.length === 0) {
-      return [];
+    const rows = chatRows?.results || [];
+    if (rows.length === 0) return [];
+
+    const chatIds = rows.map((row: any) => row.id);
+    const placeholders = chatIds.map(() => '?').join(',');
+
+    // Load all participants and their user profiles in one query for every
+    // chat in this account's list. Avoid per-chat/per-member user lookups.
+    const memberRows: any = await db.prepare(`
+      SELECT cm.chat_id, u.*
+      FROM chat_members cm
+      LEFT JOIN users u ON u.id = cm.user_id
+      WHERE cm.chat_id IN (${placeholders})
+    `).bind(...chatIds).all();
+
+    const membersByChat: Record<string, ServerUser[]> = {};
+    for (const row of (memberRows?.results || [])) {
+      if (!row.id) continue;
+      const member: ServerUser = {
+        id: row.id,
+        name: row.name || '',
+        username: row.username || '',
+        avatar: row.avatar || generateInitialsAvatarSvg(row.name || '', row.username || ''),
+        bio: row.bio || '',
+        publicKey: row.public_key || '',
+        pinHash: row.pin_hash || '',
+        isVerified: Boolean(row.is_verified),
+        status: (row.status as any) || 'offline',
+        lastSeen: row.last_seen || '',
+      };
+      usersDb[member.id] = member;
+      (membersByChat[row.chat_id] ||= []).push(member);
+    }
+
+    // Count unread messages for all of this user's chats in one grouped
+    // query, rather than running COUNT(*) once for every conversation.
+    const unreadRows: any = await db.prepare(`
+      SELECT m.chat_id, COUNT(*) AS cnt
+      FROM messages m
+      JOIN chat_members mine ON mine.chat_id = m.chat_id
+      WHERE mine.user_id = ?
+        AND m.sender_id != ?
+        AND m.status IN ('sent', 'delivered', 'sending')
+      GROUP BY m.chat_id
+    `).bind(userId, userId).all();
+    const unreadByChat: Record<string, number> = {};
+    for (const row of (unreadRows?.results || [])) {
+      unreadByChat[row.chat_id] = Number(row.cnt || 0);
     }
 
     const responseChats: any[] = [];
-    for (const r of memberRows.results) {
-      const cId = r.chat_id;
-      const chat = await getD1ChatById(db, cId);
-      if (!chat) continue;
+    for (const row of rows) {
+      const memberIds = (membersByChat[row.id] || []).map((member) => member.id);
+      const members = membersByChat[row.id] || [];
+      const isGroup = Boolean(row.is_group);
+      const isSecret = Boolean(row.is_secret);
+      let displayName = row.name || '';
+      let displayAvatar = row.avatar || '';
+      const otherUser = members.find((member) => member.id !== userId);
 
-      const rawMembers = await Promise.all(chat.memberIds.map((mId) => getFullUser(db, mId)));
-      const members = rawMembers.filter((m): m is ServerUser => m !== null);
-
-      let displayName = chat.name;
-      let displayAvatar = chat.avatar;
-
-      if (!chat.isGroup && !chat.isSecret) {
-        const otherUser = members.find((m) => m.id !== userId);
-        // If a direct-chat participant was deleted from users, don't show the
-        // orphaned conversation under a misleading/fallback name.
+      if (!isGroup && !isSecret) {
+        // Preserve existing behaviour: don't display a direct chat if its
+        // other participant no longer exists.
         if (!otherUser) continue;
         displayName = otherUser.name;
         displayAvatar = otherUser.avatar || generateInitialsAvatarSvg(otherUser.name, otherUser.username);
-      } else if (chat.isSecret) {
-        const otherUser = members.find((m) => m.id !== userId);
-        if (otherUser) {
-          displayName = `🔒 Secret Vault (${otherUser.name})`;
-          displayAvatar = otherUser.avatar;
-        }
+      } else if (isSecret && otherUser) {
+        displayName = `🔒 Secret Vault (${otherUser.name})`;
+        displayAvatar = otherUser.avatar;
       }
 
-      let unreadCount = 0;
-      try {
-        const unreadRow: any = await db.prepare(
-          `SELECT COUNT(*) as cnt FROM messages WHERE chat_id = ? AND sender_id != ? AND status IN ('sent', 'delivered', 'sending')`
-        ).bind(cId, userId).first();
-        if (unreadRow) unreadCount = Number(unreadRow.cnt || 0);
-      } catch {}
+      let lastMessage: ServerMessage | undefined;
+      if (row.last_message_id) {
+        lastMessage = {
+          id: row.last_message_id,
+          clientMsgId: row.last_message_client_msg_id,
+          chatId: row.last_message_chat_id,
+          senderId: row.last_message_sender_id,
+          senderName: row.last_message_sender_name,
+          text: row.last_message_text,
+          timestamp: row.last_message_timestamp,
+          isoDate: row.last_message_iso_date,
+          status: row.last_message_status || 'sent',
+          mediaUrl: row.last_message_media_url,
+          mediaType: row.last_message_media_type,
+          replyToId: row.last_message_reply_to_id,
+          replyToText: row.last_message_reply_to_text,
+          reactions: parseReactionsJson(row.last_message_reactions_json),
+          isEncrypted: Boolean(row.last_message_is_encrypted),
+          isEdited: Boolean(row.last_message_is_edited),
+        };
+      }
+
+      const chat: ServerChat = {
+        id: row.id,
+        name: row.name,
+        avatar: row.avatar || '',
+        isGroup,
+        isSecret,
+        encryptionFingerprint: row.encryption_fingerprint || 'KEY-AARVI-PROT',
+        selfDestructTimer: row.self_destruct_timer || 0,
+        memberIds,
+        lastMessage,
+        createdAt: row.created_at || new Date().toISOString(),
+        pinnedMessageId: row.pinned_message_id ?? null,
+      };
+      chatsDb[row.id] = chat;
 
       responseChats.push({
         ...chat,
         name: displayName,
         avatar: displayAvatar,
         members,
-        unreadCount,
+        unreadCount: unreadByChat[row.id] || 0,
         pinned: false,
       });
     }
