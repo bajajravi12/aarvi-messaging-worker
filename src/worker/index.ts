@@ -683,17 +683,15 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
     const rows = chatRows?.results || [];
     if (rows.length === 0) return [];
 
-    const chatIds = rows.map((row: any) => row.id);
-    const placeholders = chatIds.map(() => '?').join(',');
-
-    // Load all participants and their user profiles in one query for every
-    // chat in this account's list. Avoid per-chat/per-member user lookups.
+    // Load participants and their profiles for all of this user's chats
+    // with one indexed join and one bind parameter (no per-chat user reads).
     const memberRows: any = await db.prepare(`
       SELECT cm.chat_id, u.*
-      FROM chat_members cm
+      FROM chat_members mine
+      JOIN chat_members cm ON cm.chat_id = mine.chat_id
       LEFT JOIN users u ON u.id = cm.user_id
-      WHERE cm.chat_id IN (${placeholders})
-    `).bind(...chatIds).all();
+      WHERE mine.user_id = ?
+    `).bind(userId).all();
 
     const membersByChat: Record<string, ServerUser[]> = {};
     for (const row of (memberRows?.results || [])) {
