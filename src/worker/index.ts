@@ -686,7 +686,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
     // Load participants and their profiles for all of this user's chats
     // with one indexed join and one bind parameter (no per-chat user reads).
     const memberRows: any = await db.prepare(`
-      SELECT cm.chat_id, u.*
+      SELECT cm.chat_id, cm.user_id AS member_user_id, u.*
       FROM chat_members mine
       JOIN chat_members cm ON cm.chat_id = mine.chat_id
       LEFT JOIN users u ON u.id = cm.user_id
@@ -694,7 +694,9 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
     `).bind(userId).all();
 
     const membersByChat: Record<string, ServerUser[]> = {};
+    const memberIdsByChat: Record<string, string[]> = {};
     for (const row of (memberRows?.results || [])) {
+      (memberIdsByChat[row.chat_id] ||= []).push(row.member_user_id);
       if (!row.id) continue;
       const member: ServerUser = {
         id: row.id,
@@ -714,7 +716,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
 
     const responseChats: any[] = [];
     for (const row of rows) {
-      const memberIds = (membersByChat[row.id] || []).map((member) => member.id);
+      const memberIds = memberIdsByChat[row.id] || [];
       const members = membersByChat[row.id] || [];
       const isGroup = Boolean(row.is_group);
       const isSecret = Boolean(row.is_secret);
