@@ -32,6 +32,9 @@ async function ensureD1SyncIndexes(db: any): Promise<void> {
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_iso_date ON messages (chat_id, iso_date)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages (chat_id, sender_id, status)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_status_sender ON messages (chat_id, status, sender_id)'),
+        // Idempotency lookup used by every retried message send. Without this
+        // composite index SQLite may scan the full messages table.
+        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_client_sender ON messages (client_msg_id, sender_id)'),
         db.prepare('CREATE INDEX IF NOT EXISTS idx_chat_members_user_id_chat_id ON chat_members (user_id, chat_id)')
       ]);
       d1SyncIndexesReady = true;
@@ -255,6 +258,8 @@ async function ensureTables(db: any) {
       // Composite index supports unread-count filters without scanning all
       // messages in each chat.
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages(chat_id, sender_id, status);`),
+      // Supports the idempotency lookup for retried outgoing messages.
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_client_sender ON messages(client_msg_id, sender_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id);`),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);`)
