@@ -660,7 +660,14 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
         lm.reply_to_text AS last_message_reply_to_text,
         lm.reactions_json AS last_message_reactions_json,
         lm.is_encrypted AS last_message_is_encrypted,
-        lm.is_edited AS last_message_is_edited
+        lm.is_edited AS last_message_is_edited,
+        (
+          SELECT COUNT(*)
+          FROM messages unread
+          WHERE unread.chat_id = c.id
+            AND unread.sender_id != ?
+            AND unread.status IN ('sent', 'delivered', 'sending')
+        ) AS unread_count
       FROM chat_members mine
       JOIN chats c ON c.id = mine.chat_id
       LEFT JOIN messages lm ON lm.id = (
@@ -671,7 +678,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
         LIMIT 1
       )
       WHERE mine.user_id = ?
-    `).bind(userId).all();
+    `).bind(userId, userId).all();
 
     const rows = chatRows?.results || [];
     if (rows.length === 0) return [];
@@ -705,22 +712,6 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
       };
       usersDb[member.id] = member;
       (membersByChat[row.chat_id] ||= []).push(member);
-    }
-
-    // Count unread messages for all of this user's chats in one grouped
-    // query, rather than running COUNT(*) once for every conversation.
-    const unreadRows: any = await db.prepare(`
-      SELECT m.chat_id, COUNT(*) AS cnt
-      FROM messages m
-      JOIN chat_members mine ON mine.chat_id = m.chat_id
-      WHERE mine.user_id = ?
-        AND m.sender_id != ?
-        AND m.status IN ('sent', 'delivered', 'sending')
-      GROUP BY m.chat_id
-    `).bind(userId, userId).all();
-    const unreadByChat: Record<string, number> = {};
-    for (const row of (unreadRows?.results || [])) {
-      unreadByChat[row.chat_id] = Number(row.cnt || 0);
     }
 
     const responseChats: any[] = [];
@@ -777,7 +768,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
         memberIds,
         lastMessage,
         createdAt: row.created_at || new Date().toISOString(),
-        pinnedMessageId: row.pinned_message_id ?? null,
+        pinnedMessageId: null,
       };
       chatsDb[row.id] = chat;
 
@@ -786,7 +777,7 @@ async function getD1ChatsForUser(db: any, userId: string): Promise<any[]> {
         name: displayName,
         avatar: displayAvatar,
         members,
-        unreadCount: unreadByChat[row.id] || 0,
+        unreadCount: Number(row.unread_count || 0),
         pinned: false,
       });
     }
