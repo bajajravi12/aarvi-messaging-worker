@@ -17,34 +17,7 @@ const DEFAULT_VAPID_PUBLIC_KEY = '';
 const DEFAULT_VAPID_PRIVATE_KEY = '';
 const DEFAULT_VAPID_SUBJECT = '';
 
-// D1 indexes keep incremental sync from scanning the entire messages table
-// once per chat on every poll. This cache is per Worker isolate; IF NOT EXISTS
-// makes initialization safe when several isolates start at once.
-let d1SyncIndexesReady = false;
-let d1SyncIndexesPromise: Promise<void> | null = null;
-
-async function ensureD1SyncIndexes(db: any): Promise<void> {
-  if (d1SyncIndexesReady) return;
-  if (!d1SyncIndexesPromise) {
-    d1SyncIndexesPromise = (async () => {
-      await db.batch([
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_updated_at ON messages (chat_id, updated_at)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_iso_date ON messages (chat_id, iso_date)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages (chat_id, sender_id, status)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_chat_status_sender ON messages (chat_id, status, sender_id)'),
-        // Idempotency lookup used by every retried message send. Without this
-        // composite index SQLite may scan the full messages table.
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_client_sender ON messages (client_msg_id, sender_id)'),
-        db.prepare('CREATE INDEX IF NOT EXISTS idx_chat_members_user_id_chat_id ON chat_members (user_id, chat_id)')
-      ]);
-      d1SyncIndexesReady = true;
-    })().catch((error) => {
-      d1SyncIndexesPromise = null;
-      console.error('[D1] Failed to ensure sync indexes:', error);
-    });
-  }
-  await d1SyncIndexesPromise;
-}
+// D1 indexes are managed by migrations, not created on request paths.
 
 export interface ServerUser {
   id: string;
@@ -250,19 +223,7 @@ async function ensureTables(db: any) {
         expires_at INTEGER NOT NULL,
         PRIMARY KEY (chat_id, user_id)
       );`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_typing_chat_expires ON typing_status(chat_id, expires_at);`),
-      // --- Indexes added to fix D1 free-tier read-limit exhaustion ---
-      // Without these, every "WHERE chat_id = ?" query did a full table scan.
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_id_iso ON messages(chat_id, iso_date);`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_status ON messages(chat_id, status);`),
-      // Composite index supports unread-count filters without scanning all
-      // messages in each chat.
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status ON messages(chat_id, sender_id, status);`),
-      // Supports the idempotency lookup for retried outgoing messages.
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_messages_client_sender ON messages(client_msg_id, sender_id);`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(user_id);`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_chat_members_chat ON chat_members(chat_id);`)
+
     ]);
 
     // Existing D1 databases are not altered by CREATE TABLE IF NOT EXISTS.
@@ -2076,10 +2037,8 @@ export default {
         const userMessagesMap: Record<string, ServerMessage[]> = {};
 
         if (env.DB) {
-          // Ensure indexes once per Worker isolate so incremental sync can seek
-          // directly to this user's chat messages instead of scanning the table.
-          await ensureD1SyncIndexes(env.DB);
-          if (!since) {
+          // Indexes are provisioned by D1 migrations; no DDL on sync requests.
+                    if (!since) {
             // First sync after login/reload: full snapshot, as before.
             userChats = await getD1ChatsForUser(env.DB, currentUserId);
             for (const c of userChats) {
