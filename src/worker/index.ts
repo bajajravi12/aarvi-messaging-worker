@@ -1013,7 +1013,7 @@ export class RealtimeHub {
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
     const jwtSecret = env.JWT_SECRET || '';
