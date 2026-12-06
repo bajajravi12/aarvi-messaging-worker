@@ -1399,7 +1399,7 @@ export default function App() {
 
     let stopped = false;
     const pollTyping = async () => {
-      if (document.visibilityState !== 'visible' || !document.visibilityState === 'visible') return;
+      if (document.visibilityState !== 'visible') return;
       const result = await apiGetTyping(activeChatId);
       if (stopped) return;
 
