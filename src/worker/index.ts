@@ -248,10 +248,7 @@ async function ensureTables(db: any) {
         ).run();
       }
 
-      await db.prepare(
-        `CREATE INDEX IF NOT EXISTS idx_messages_chat_updated
-         ON messages(chat_id, updated_at)`
-      ).run();
+      // Index creation is handled by the versioned D1 migration, not cold starts.
     } catch (migrationError) {
       console.error('Messages updated_at migration failed:', migrationError);
       throw migrationError;
