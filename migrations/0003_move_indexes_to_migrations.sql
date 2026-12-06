@@ -6,9 +6,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_status
 CREATE INDEX IF NOT EXISTS idx_messages_chat_status_sender
   ON messages(chat_id, status, sender_id);
 
-CREATE INDEX IF NOT EXISTS idx_messages_client_sender
-  ON messages(client_msg_id, sender_id);
-
 CREATE INDEX IF NOT EXISTS idx_chat_members_user_id_chat_id
   ON chat_members(user_id, chat_id);
 
