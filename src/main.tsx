@@ -9,10 +9,14 @@ type ErrorBoundaryState = {
   stack: string;
 };
 
+type ErrorBoundaryProps = { children?: React.ReactNode };
+
 class ErrorBoundary extends React.Component<
-  React.PropsWithChildren,
+  ErrorBoundaryProps,
   ErrorBoundaryState
 > {
+  declare props: Readonly<ErrorBoundaryProps>;
+
   state: ErrorBoundaryState = {
     hasError: false,
     message: '',
