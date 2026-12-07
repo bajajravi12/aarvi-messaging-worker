@@ -385,6 +385,7 @@ export default function App() {
       }
 
       let fetchedChats: Chat[] = [];
+      let chatSnapshotTimestamp = '';
 
       // A transient /api/chats failure must never make an existing account
       // appear to have no conversations. Retry before accepting an empty
@@ -394,6 +395,7 @@ export default function App() {
           const data = await apiFetchChats();
           if (data && Array.isArray(data.chats)) {
             fetchedChats = data.chats;
+            chatSnapshotTimestamp = data.timestamp || '';
             if (fetchedChats.length > 0 || attempt === 3) {
               break;
             }
@@ -407,68 +409,15 @@ export default function App() {
         }
       }
 
-      // Use a fresh full sync as a second source of truth. This is
-      // especially important on another device where there is no local
-      // chat cache.
-      try {
-        const syncRes = await apiSync();
-        if (
-          syncRes &&
-          Array.isArray(syncRes.chats)
-        ) {
-          const chatMap = new Map<string, Chat>();
-
-          for (const chat of fetchedChats) {
-            chatMap.set(chat.id, chat);
-          }
-
-          for (const chat of syncRes.chats as Chat[]) {
-            chatMap.set(chat.id, chat);
-          }
-
-          fetchedChats = Array.from(chatMap.values());
-
-          // Save the server cursor from the initial snapshot. Without this,
-          // the first background poll can accidentally run another full sync.
-          if (syncRes.timestamp) {
-            lastSyncTimestampRef.current = syncRes.timestamp;
-          }
-        }
-      } catch {}
-
+      // /api/chats already returns the chat snapshot and its sync cursor.
+      // Do not issue a second full /api/sync snapshot during login.
+      if (chatSnapshotTimestamp) {
+        lastSyncTimestampRef.current = chatSnapshotTimestamp;
+      }
       setChats(fetchedChats);
 
-      // Load the complete persisted message history for every restored chat.
-      fetchedChats.forEach(
-        (chat: Chat) => {
-          apiFetchMessages(chat.id)
-            .then((mRes) => {
-              if (
-                mRes &&
-                mRes.messages
-              ) {
-                seedHistoricMessageIds(
-                  mRes.messages.map(
-                    (m: Message) => m.id
-                  )
-                );
-
-                setMessagesMap(
-                  (prev) => ({
-                    ...prev,
-                    [chat.id]:
-                      mergeServerAndLocalMessages(
-                        prev[chat.id] || [],
-                        mRes.messages,
-                        deletedMessageIdsRef.current
-                      )
-                  })
-                );
-              }
-            })
-            .catch(() => {});
-        }
-      );
+      // Message history is loaded lazily only when a conversation is opened.
+      // The browser cache can render immediately while the active chat refreshes.
     };
 
     loadAccountData().catch(() => {});
@@ -1087,6 +1036,7 @@ export default function App() {
 
     const pollSync =
       async () => {
+        if (document.visibilityState !== 'visible') return;
         if (isSyncingRef.current) {
           return;
         }
@@ -1346,7 +1296,7 @@ export default function App() {
     const syncInterval =
       setInterval(
         pollSync,
-        6000
+        15000
       );
 
     const handleVisibilityChange =
@@ -1622,6 +1572,10 @@ export default function App() {
           )
         );
       }).catch(() => {});
+
+      // Load history on demand. If this chat is already cached, realtime
+      // events and incremental sync keep it current without re-reading 50 rows.
+      if ((messagesMap[chatId] || []).length > 0) return;
 
       apiFetchMessages(
         chatId
