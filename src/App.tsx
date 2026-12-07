@@ -1037,6 +1037,9 @@ export default function App() {
     const pollSync =
       async () => {
         if (document.visibilityState !== 'visible') return;
+        // The chat bootstrap owns the initial snapshot. Avoid a duplicate
+        // full sync until its timestamp cursor has been established.
+        if (!lastSyncTimestampRef.current) return;
         if (isSyncingRef.current) {
           return;
         }
