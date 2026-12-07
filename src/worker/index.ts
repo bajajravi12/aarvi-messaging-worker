@@ -753,7 +753,7 @@ async function getD1MessagesForChat(db: any, chatId: string): Promise<ServerMess
     // Restore only the latest 100 messages per chat. Loading 500 for every
     // chat on each login multiplies D1 rows read as chat history grows.
     const rows: any = await db.prepare(
-      'SELECT * FROM messages WHERE chat_id = ? ORDER BY iso_date DESC LIMIT 100'
+      'SELECT * FROM messages WHERE chat_id = ? ORDER BY iso_date DESC LIMIT 50'
     ).bind(chatId).all();
 
     if (!rows || !rows.results) return [];
